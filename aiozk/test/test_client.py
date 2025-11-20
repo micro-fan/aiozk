@@ -83,8 +83,7 @@ async def test_session_reconnect(servers):
 
 
 @pytest.mark.asyncio
-async def test_raw_get(full_zk, path):
-    # type: (aiozk.ZKClient, str) -> None
+async def test_raw_get(full_zk: aiozk.ZKClient, path: str) -> None:
     """Test that get returns data + stat"""
     data, stat = await full_zk.get(path)
     assert data is None
@@ -92,8 +91,7 @@ async def test_raw_get(full_zk, path):
 
 
 @pytest.mark.asyncio
-async def test_raw_set(full_zk, path):
-    # type: (aiozk.ZKClent, str) -> None
+async def test_raw_set(full_zk: aiozk.ZKClent, path: str) -> None:
     """Test that raw set returns Stat"""
     stat = await full_zk.set(path, 'asdf', -1)
     assert stat.data_length == 4
