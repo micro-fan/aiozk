@@ -70,22 +70,25 @@ class Connection:
 
         log.debug('Actual connection to server %s:%d', self.host, self.port)
 
-    async def connect(self):
-        log.debug('Initial connection to server %s:%d', self.host, self.port)
-
+    async def _open_connection(self):
         try:
-            self.reader, self.writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port), timeout=self.read_timeout
-            )
+            return await asyncio.wait_for(asyncio.open_connection(self.host, self.port), timeout=self.read_timeout)
         except asyncio.TimeoutError:
             raise TimeoutError(f'Connection to {self.host}:{self.port} timed out after {self.read_timeout} seconds')
 
+    async def connect(self):
+        log.debug('Initial connection to server %s:%d', self.host, self.port)
+
+        self.reader, self.writer = await self._open_connection()
+
         try:
-            await self._make_handshake()
+            await asyncio.wait_for(self._make_handshake(), timeout=self.read_timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f'Handshake with {self.host}:{self.port} timed out after {self.read_timeout} seconds')
         finally:
             self.writer.close()
 
-        self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
+        self.reader, self.writer = await self._open_connection()
 
     async def send_connect(self, request):
         # meant to be used before the read_loop starts
