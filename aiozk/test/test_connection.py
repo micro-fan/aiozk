@@ -1,9 +1,12 @@
 import asyncio
+import socket
+import struct
 from unittest import mock
 
 import pytest
 
 import aiozk.connection
+from aiozk import exc, protocol
 
 
 @pytest.fixture
@@ -22,14 +25,20 @@ def connection():
 @pytest.fixture
 async def connection_to():
     servers = []
+    connections = []
 
     async def _connection_to(handler):
         server = await asyncio.start_server(handler, '127.0.0.1', 0)
         servers.append(server)
         host, port = server.sockets[0].getsockname()
-        return aiozk.connection.Connection(host, port, watch_handler=mock.MagicMock(), read_timeout=0.5)
+        connection = aiozk.connection.Connection(host, port, watch_handler=mock.MagicMock(), read_timeout=0.5)
+        connections.append(connection)
+        return connection
 
     yield _connection_to
+    for connection in connections:
+        if connection.writer:
+            connection.writer.close()
     for server in servers:
         server.close()
 
@@ -76,6 +85,71 @@ async def test_connect_timeout_when_second_connection_hangs(connection_to, monke
 
     assert attempts == 2
     assert connection.version_info == (3, 9, 3)
+
+
+async def start_reading(connection):
+    connection.reader, connection.writer = await asyncio.open_connection(connection.host, connection.port)
+    connection.start_read_loop()
+
+
+@pytest.mark.asyncio
+async def test_requests_in_flight_time_out_when_server_closes_connection(connection_to):
+    """
+    ConnectError would let Session resend them. ZooKeeper closes the connection on an oversized request, so with the
+    default retry policy that one would be resent again and again.
+    """
+    requests = [protocol.PingRequest(), protocol.ExistsRequest(path='/', watch=False)]
+
+    async def close_on_requests(reader, writer):
+        for _ in requests:
+            await reader.readexactly(struct.unpack('!i', await reader.readexactly(4))[0])
+        writer.close()
+
+    connection = await connection_to(close_on_requests)
+    await start_reading(connection)
+    futures = [connection.send(request, xid=1) for request in requests]
+
+    await asyncio.wait(futures, timeout=5)
+
+    assert [type(future.exception()) for future in futures if future.done()] == [exc.TimeoutError] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reset', [False, True])
+async def test_request_fails_after_server_closed_connection(connection_to, reset):
+    async def close_at_once(reader, writer):
+        if reset:
+            linger = struct.pack('ii', 1, 0)
+            writer.get_extra_info('socket').setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        writer.close()
+
+    connection = await connection_to(close_at_once)
+    await start_reading(connection)
+    await asyncio.wait_for(connection.read_loop_task, 5)
+
+    with pytest.raises(exc.ConnectError):
+        await asyncio.wait_for(connection.send(protocol.PingRequest()), 5)
+
+
+@pytest.mark.asyncio
+async def test_request_after_close_reply_times_out(connection_to):
+    """ConnectError would let the closing Session retry it and wait for a reconnect that never comes."""
+
+    async def reply_and_close(reader, writer):
+        await reader.read(1)
+        writer.write(struct.pack('!iiqi', 16, 1, 0, 0))
+        writer.close()
+
+    connection = await connection_to(reply_and_close)
+    await start_reading(connection)
+    await asyncio.wait_for(connection.send(protocol.CloseRequest(), xid=1), 5)
+    await asyncio.wait_for(connection.read_loop_task, 5)
+
+    request = connection.send(protocol.ExistsRequest(path='/', watch=False), xid=2)
+    await connection.close(5)
+
+    with pytest.raises(exc.TimeoutError):
+        await asyncio.wait_for(request, 5)
 
 
 @pytest.mark.asyncio
