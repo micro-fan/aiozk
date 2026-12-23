@@ -83,6 +83,31 @@ async def test_acquisition_failure_deadlock(zk, path):
 
 
 @pytest.mark.asyncio
+async def test_acquire_times_out_when_session_is_lost_past_deadline(zk, path):
+    """A return without an exception would tell the caller that it holds the lock."""
+    lock = zk.recipes.Lock(path)
+    await lock.ensure_path()
+    analyze_siblings = lock.analyze_siblings
+
+    async def analyze_siblings_after_session_loss():
+        await zk.delete(lock.owned_paths['lock'])
+        clock.time.return_value = 2
+        return await analyze_siblings()
+
+    try:
+        with mock.patch('aiozk.deadline.time') as clock:
+            clock.time.return_value = 0
+            with mock.patch.object(lock, 'analyze_siblings', analyze_siblings_after_session_loss):
+                with pytest.raises(TimeoutError):
+                    await lock.acquire(timeout=1)
+
+        async with lock:
+            assert lock.locked()
+    finally:
+        await zk.deleteall(path)
+
+
+@pytest.mark.asyncio
 async def test_timeout_accuracy(zk, path):
     try:
         async with zk.recipes.Lock(path):
