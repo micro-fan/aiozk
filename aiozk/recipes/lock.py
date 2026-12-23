@@ -35,6 +35,10 @@ class Lock(BaseLock):
 
             self.is_locked = True
 
+        if not self.is_locked:
+            self.in_use = False
+            raise exc.TimeoutError
+
     async def release(self):
         try:
             await self.get_out_of_line(self.znode_label)
