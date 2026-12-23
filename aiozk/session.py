@@ -68,7 +68,10 @@ class Session:
             safe_states.append(States.READ_ONLY)
 
         if self.state in safe_states:
-            return
+            if not self.conn.aborted:
+                return
+            # A request sent now would fail unsent, and the retry policy may forbid sending it again
+            self.state.transition_to(States.SUSPENDED)
 
         await self.state.wait_for(*safe_states)
 
@@ -207,9 +210,10 @@ class Session:
         response = None
         while not response:
             await self.retry_policy.enforce(request)
-            await self.ensure_safe_state(writing=request.writes_data)
 
             try:
+                await self.ensure_safe_state(writing=request.writes_data)
+
                 self.xid += 1
                 if self.xid > 0x7FFFFFFF:
                     # xid should not exceed the maximum of 32 bit signed integer
@@ -331,7 +335,10 @@ class Session:
         self.closing = True
         if self.repair_loop_task:
             self.repair_loop_task.cancel()
-            await asyncio.wait_for(self.send(protocol.CloseRequest()), self.timeout)
+            try:
+                await asyncio.wait_for(self.send(protocol.CloseRequest()), self.timeout)
+            except exc.TimeoutError:
+                raise asyncio.TimeoutError
         if self.state.current_state != States.LOST:
             self.state.transition_to(States.LOST)
         if self.conn:

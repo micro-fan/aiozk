@@ -270,6 +270,45 @@ async def test_send_timeout(servers, path):
 
 
 @pytest.mark.asyncio
+async def test_request_after_lost_connection_is_sent_once(servers):
+    session = aiozk.session.Session(servers, 3, aiozk.session.RetryPolicy.once(), False, None)
+    await session.start()
+    lost = session.conn
+    lost.reader.feed_eof()
+    await asyncio.wait_for(lost.read_loop_task, 1)
+
+    try:
+        await asyncio.wait_for(session.send(protocol.ExistsRequest(path='/', watch=False)), session.timeout)
+        assert session.conn is not lost
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_request_cancelled_before_sending_keeps_its_attempt(session):
+    """Transaction.commit() sends the same request object when called again."""
+    session.retry_policy = aiozk.session.RetryPolicy.once()
+    session.ensure_safe_state.side_effect = [asyncio.CancelledError, None]
+    session.conn.send.return_value = (1, mock.sentinel.response)
+    request = protocol.ExistsRequest(path='/', watch=False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await session.send(request)
+
+    assert await session.send(request) is mock.sentinel.response
+
+
+@pytest.mark.asyncio
+async def test_close_times_out_when_server_disconnects_without_reply(session):
+    session.started = True
+    session.repair_loop_task = mock.MagicMock()
+    session.conn.send.side_effect = exc.TimeoutError('zookeeper.test', '2181')
+
+    with pytest.raises(asyncio.TimeoutError):
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_find_server(session, retry_policy):
     session.make_connection = mock.AsyncMock()
     conn = mock.MagicMock()

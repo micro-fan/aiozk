@@ -33,6 +33,7 @@ class Connection:
         self.reader = None
         self.writer = None
         self.closing = False
+        self.aborted = False
 
         self.version_info = None
         self.start_read_only = None
@@ -115,7 +116,7 @@ class Connection:
         loop = asyncio.get_running_loop()
         f = loop.create_future()
 
-        if self.closing:
+        if self.closing or self.aborted:
             f.set_exception(exc.ConnectError(self.host, self.port))
             return f
 
@@ -158,7 +159,12 @@ class Connection:
         while not self.closing or self.pending_count() > 0:
             try:
                 xid, zxid, response = await self.read_response()
-            except (ConnectionAbortedError, asyncio.CancelledError):
+            except asyncio.CancelledError:
+                return
+            except ConnectionAbortedError:
+                # The server closes the connection to reject a request too. On ConnectError
+                # Session would resend it, if the retry policy allows
+                self.abort(exc.TimeoutError)
                 return
             except Exception:
                 log.exception('Error reading response.')
@@ -180,6 +186,10 @@ class Connection:
                     f.set_exception(response)
                 else:
                     f.set_result((zxid, response))
+
+            if isinstance(response, protocol.CloseResponse):
+                # EOF comes next, and the rest is up to close()
+                return
 
     async def _read(self, size=-1):
         remaining_size = size
@@ -239,6 +249,7 @@ class Connection:
         ``ConnectError``).
         """
         log.warning('Aborting connection to %s:%s', self.host, self.port)
+        self.aborted = True
 
         def abort_pending(f):
             exc_info = sys.exc_info()
