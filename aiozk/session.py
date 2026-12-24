@@ -179,6 +179,7 @@ class Session:
         self.last_zxid = zxid
 
     async def repair_loop(self):
+        backoff = RetryPolicy.exponential_backoff(maximum=MAX_FIND_WAIT)
         while not self.closing:
             log.debug('Await for repairable state')
             await self.state.wait_for(States.SUSPENDED, States.LOST)
@@ -198,13 +199,30 @@ class Session:
                 self.password = b'\x00'
                 continue
 
+            self.conn.start_read_loop()
+
+            # Restore watches before the session is usable; reconnect if it fails
+            try:
+                await asyncio.wait_for(self.set_existing_watches(), self.timeout)
+            except (exc.ZKError, asyncio.TimeoutError) as e:
+                log.warning('Failed to restore watches on %s:%s: %r', self.conn.host, self.conn.port, e)
+                await backoff.enforce()
+                continue
+            backoff.clear(None)
+
             if self.conn.start_read_only:
                 self.state.transition_to(States.READ_ONLY)
             else:
                 self.state.transition_to(States.CONNECTED)
 
-            self.conn.start_read_loop()
-            await self.set_existing_watches()
+    def next_xid(self):
+        self.xid += 1
+        if self.xid > 0x7FFFFFFF:
+            # xid should not exceed the maximum of 32 bit signed integer
+            # and it should be positive value because a few negative
+            # values are special xid.
+            self.xid = 1
+        return self.xid
 
     async def send(self, request):
         response = None
@@ -214,13 +232,7 @@ class Session:
             try:
                 await self.ensure_safe_state(writing=request.writes_data)
 
-                self.xid += 1
-                if self.xid > 0x7FFFFFFF:
-                    # xid should not exceed the maximum of 32 bit signed integer
-                    # and it should be positive value because a few negative
-                    # values are special xid.
-                    self.xid = 1
-                zxid, response = await self.conn.send(request, xid=self.xid)
+                zxid, response = await self.conn.send(request, xid=self.next_xid())
                 self.last_zxid = zxid
                 self.set_heartbeat()
                 self.retry_policy.clear(request)
@@ -260,7 +272,7 @@ class Session:
             timeout = self.timeout - self.timeout / HEARTBEAT_FREQUENCY
             zxid, _ = await asyncio.wait_for(self.conn.send(protocol.PingRequest()), timeout)
             self.last_zxid = zxid
-        except (exc.ConnectError, asyncio.TimeoutError):
+        except (exc.ConnectError, exc.TimeoutError, asyncio.TimeoutError):
             if self.state != States.SUSPENDED:
                 self.state.transition_to(States.SUSPENDED)
         except Exception as e:
@@ -324,7 +336,9 @@ class Session:
             elif event_type == protocol.WatchEvent.CHILDREN_CHANGED:
                 request.child_watches.append(path)
 
-        await self.send(request)
+        # Not self.send(): it would wait for repair_loop, the caller
+        zxid, _ = await self.conn.send(request, xid=self.next_xid())
+        self.last_zxid = zxid
 
     async def close(self):
         if not self.started:

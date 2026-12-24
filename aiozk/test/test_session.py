@@ -284,6 +284,75 @@ async def test_request_after_lost_connection_is_sent_once(servers):
         await session.close()
 
 
+def fail_on_set_watches(session, times=None, failure='closed'):
+    """Make the session's new connections fail once SetWatches is sent, the first `times` times."""
+    attempts = []
+    make_connection = session.make_connection
+
+    async def make_connection_failing_on_set_watches(host, port):
+        conn = await make_connection(host, port)
+        if conn is None:
+            return conn
+        send = conn.send
+
+        def send_and_fail(request, xid=None):
+            future = send(request, xid)
+            if isinstance(request, protocol.SetWatchesRequest):
+                attempts.append(request)
+                if times is None or len(attempts) <= times:
+                    if failure == 'reset':
+                        conn.reader.set_exception(ConnectionResetError())
+                    conn.writer.close()
+            return future
+
+        conn.send = send_and_fail
+        return conn
+
+    session.make_connection = make_connection_failing_on_set_watches
+    return attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['closed', 'reset'])
+async def test_repair_loop_goes_on_when_connection_fails_while_restoring_watches(servers, path, failure):
+    """Through Session.send, a closed connection ended the repair loop and a reset one deadlocked it."""
+    session = aiozk.session.Session(servers, 3, aiozk.session.RetryPolicy.forever(), False, None)
+    await session.start()
+    session.add_watch_callback(protocol.WatchEvent.CREATED, path, mock.Mock())
+    attempts = fail_on_set_watches(session, times=1, failure=failure)
+    lost = session.conn
+    lost.reader.feed_eof()
+    await asyncio.wait_for(lost.read_loop_task, 1)
+
+    try:
+        await asyncio.wait_for(session.send(protocol.ExistsRequest(path='/', watch=False)), session.timeout)
+        assert len(attempts) == 2
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_repair_loop_backs_off_when_restoring_watches_keeps_failing(servers, path, monkeypatch):
+    """Reconnecting at once on every failure would load the servers."""
+    monkeypatch.setattr(aiozk.session, 'MAX_FIND_WAIT', 1)
+    session = aiozk.session.Session(servers, 3, aiozk.session.RetryPolicy.forever(), False, None)
+    await session.start()
+    session.add_watch_callback(protocol.WatchEvent.CREATED, path, mock.Mock())
+    attempts = fail_on_set_watches(session)
+    session.state.transition_to(States.SUSPENDED)
+
+    try:
+        await asyncio.sleep(0.5)
+        # Retried at once, then after MAX_FIND_WAIT
+        assert len(attempts) == 2
+        assert session.state == States.SUSPENDED
+
+        del session.make_connection
+        await asyncio.wait_for(session.send(protocol.ExistsRequest(path='/', watch=False)), session.timeout)
+    finally:
+        await session.close()
+
+
 @pytest.mark.asyncio
 async def test_request_cancelled_before_sending_keeps_its_attempt(session):
     """Transaction.commit() sends the same request object when called again."""
@@ -306,6 +375,17 @@ async def test_close_times_out_when_server_disconnects_without_reply(session):
 
     with pytest.raises(asyncio.TimeoutError):
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_suspends_when_server_closes_connection_during_ping(session):
+    """A ping in flight fails with exc.TimeoutError when the server closes the connection."""
+    session.conn.send.side_effect = exc.TimeoutError('zookeeper.test', '2181')
+
+    await session.heartbeat()
+
+    assert session.state == States.SUSPENDED
+    session.set_heartbeat.assert_called_once_with()
 
 
 @pytest.mark.asyncio
