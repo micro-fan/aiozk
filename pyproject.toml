@@ -63,6 +63,7 @@ dev = [
     'asynctest',
     'pytest-cov',
     'tox',
+    'tox-uv',
     'tox-docker',
     'codecov',
 ]
@@ -108,3 +109,6 @@ exclude = []
 docstring-quotes = 'double'
 inline-quotes = 'single'
 multiline-quotes = 'single'
+
+[tool.uv.dependency-groups]
+dev = { requires-python = '>=3.11' }

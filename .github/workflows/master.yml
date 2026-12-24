@@ -17,7 +17,7 @@ jobs:
     - uses: actions/checkout@v4
     - uses: astral-sh/setup-uv@v6
     - run: uv python install 3.8 3.9 3.11 3.13
-    - run: uv run tox
+    - run: uv run --python 3.13 tox
       env:
         # tox-docker 5.0.0 reads NetworkSettings.Gateway, removed in Docker Engine 29
         TOX_DOCKER_GATEWAY: 127.0.0.1
